@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="pt">
+<head>
+<meta charset="utf-8" />
+<title>Relatório de Gatekeeping — {{ report.run_id }}</title>
+<style>
+  @page { size: 8.5in 11in; }
+  *{ box-sizing:border-box; }
+  html,body{ margin:0; padding:0; }
+  body{
+    font-family: Arial, Helvetica, sans-serif;
+    font-size:9pt; line-height:1.5; color:#243447; background:#ffffff;
+  }
+  h1,h2,h3,h4{
+    font-family: Calibri, "Segoe UI", Arial, sans-serif;
+    color:#0a2540; margin:0; font-weight:700;
+  }
+  p{ margin:0 0 7pt; }
+  .muted{ color:#5b6570; }
+  .small{ font-size:8pt; }
+
+  /* Capa — igual ao RAD */
+  .cover{ text-align:center; padding-top:46pt; page-break-after:always; }
+  .cover .brand{
+    font-family:Arial, Helvetica, sans-serif; font-size:16pt; font-weight:700;
+    color:#0066cc; letter-spacing:.02em;
+  }
+  .cover h1{ font-family:Arial, Helvetica, sans-serif; font-size:25pt; line-height:1.18; margin:40pt 0 10pt; }
+  .cover .subtitle{
+    font-family:Arial, Helvetica, sans-serif; font-size:14pt; font-weight:700; color:#0066cc;
+  }
+  .cover .lede{
+    font-family:Arial, Helvetica, sans-serif; font-style:italic; font-size:10pt;
+    color:#5b6570; margin:18pt auto 0; max-width:118mm; line-height:1.5;
+  }
+  .cover .place{
+    font-family:Arial, Helvetica, sans-serif; font-weight:700; font-size:9pt;
+    color:#0a2540; letter-spacing:.10em; margin-top:80pt;
+  }
+
+  /* Secções */
+  section{ margin-top:20pt; }
+  section.page{ margin-top:0; page-break-before:always; }
+  h2{ font-size:15pt; margin:0 0 10pt; }
+  h3{ font-size:11.5pt; color:#0066cc; margin:14pt 0 6pt; }
+
+  /* Tabelas no padrão RAD */
+  table{ width:100%; border-collapse:collapse; margin:4pt 0 10pt; }
+  thead th{
+    background:#0a2540; color:#ffffff; font-family:Arial, Helvetica, sans-serif;
+    font-weight:700; font-size:8pt; text-align:left; padding:5pt 6pt;
+    border:0.5pt solid #0a2540; text-transform:uppercase; letter-spacing:.02em;
+  }
+  tbody td{
+    font-size:8pt; padding:4.5pt 6pt; border:0.5pt solid #cbd5e1;
+    vertical-align:top; color:#243447;
+  }
+  tbody tr:nth-child(even) td{ background:#f8fafc; }
+  td.k{
+    background:#f0f5fa; color:#0a2540; font-weight:700; width:32%;
+  }
+  tbody tr:nth-child(even) td.k{ background:#f0f5fa; }
+
+  /* Callout institucional (label navy + valor ice) */
+  table.callout{ margin:4pt 0 12pt; }
+  table.callout td{ border:0.5pt solid #cbd5e1; padding:8pt 10pt; vertical-align:middle; font-size:9pt; }
+  table.callout td.lbl{
+    background:#0a2540; color:#ffffff; font-size:8pt; font-weight:700;
+    letter-spacing:.05em; text-transform:uppercase; width:30%;
+  }
+  table.callout td.val{ background:#f0f5fa; }
+
+  /* Vereditos (apenas cor de texto, sem fundos) */
+  .v{ font-weight:700; font-size:8pt; letter-spacing:.02em; }
+  .v-PASS{ color:#0066cc; }
+  .v-FAIL{ color:#b42318; }
+  .v-PARTIAL{ color:#b7791f; }
+  .v-NOT_IMPLEMENTED,.v-BLOCKED{ color:#243447; }
+  .v-UNVERIFIABLE{ color:#6b7280; }
+  .dec-APPROVE{ color:#0066cc; }
+  .dec-APPROVE_WITH_CONDITIONS{ color:#b7791f; }
+  .dec-REJECT{ color:#b42318; }
+  .dec-HOLD{ color:#243447; }
+
+  /* Detalhe por funcionalidade */
+  .case{ page-break-inside:avoid; margin:0 0 14pt; }
+  .case h3{ margin:0 0 5pt; }
+  .case table{ margin:0 0 4pt; }
+  .case td.k{ width:20%; }
+  .evidence{ width:100%; border-collapse:collapse; margin-top:6pt; }
+  .evidence td{
+    border:0.5pt solid #cbd5e1; padding:5pt; text-align:center; vertical-align:top;
+    width:50%; background:#ffffff;
+  }
+  .evidence img{
+    max-width:100%; max-height:58mm; object-fit:contain; display:block; margin:0 auto;
+  }
+  .evidence .cap{ font-size:7pt; color:#5b6570; margin-top:2pt; }
+
+  /* Recomendações — marcadores RAD */
+  ul.reco{ list-style:none; margin:2pt 0 0; padding:0; }
+  ul.reco li{ position:relative; padding-left:18pt; margin:0 0 5pt; font-size:9pt; }
+  ul.reco li::before{ content:"•"; position:absolute; left:3pt; top:0; color:#0a2540; font-weight:700; }
+
+  /* Assinaturas — igual ao RAD */
+  table.sign{ margin-top:14pt; }
+  table.sign thead th{ font-size:8pt; }
+  table.sign tbody td{ font-size:8pt; padding:9pt 6pt 6pt; border:0.5pt solid #cbd5e1; }
+  table.sign tbody tr:nth-child(even) td{ background:#ffffff; }
+  table.sign td b{ color:#0a2540; }
+
+  @media print{ body{ -webkit-print-color-adjust:exact; print-color-adjust:exact; } }
+  @media screen and (max-width:720px){
+    body{ padding:12px; font-size:13px; }
+    .cover{ padding-top:20px; }
+    .cover h1{ font-size:20px; margin:16px 0 8px; }
+    table{ display:block; overflow-x:auto; -webkit-overflow-scrolling:touch; }
+    .evidence td{ display:block; width:100%; }
+  }
+</style>
+</head>
+<body>
+{% set dv = report.decision.value %}
+{% set counts = counts|default({}) %}
+{% set dlabel = {'APPROVE':'APROVAR','APPROVE_WITH_CONDITIONS':'APROVAR COM CONDIÇÕES','REJECT':'RECUSAR','HOLD':'RETER'}[dv] %}
+{% set sev = {'low':'Baixa','medium':'Média','high':'Alta','critical':'Crítica'} %}
+
+<div class="cover">
+  <div class="brand">{{ report.system }}</div>
+  <h1>RELATÓRIO DE GATEKEEPING<br/>VALIDAÇÃO FUNCIONAL<br/>E DE ACEITAÇÃO</h1>
+  <div class="subtitle">Avaliação independente face aos requisitos e às atividades declaradas</div>
+  <p class="lede">Documento consolidado de validação, evidências e decisão de gatekeeping
+     da solução {{ report.system }}.</p>
+  <div class="place">{{ report.executed_at[:10] if report.executed_at else "—" }}</div>
+</div>
+
+<section class="page" id="sumario">
+  <h2>1. Sumário executivo</h2>
+  <table class="callout">
+    <tr>
+      <td class="lbl">Decisão</td>
+      <td class="val"><b class="dec-{{ dv }}">{{ dlabel }}</b> — {{ report.summary }}</td>
+    </tr>
+  </table>
+
+  <h3>1.1 Resumo de vereditos</h3>
+  <table>
+    <thead>
+      <tr>
+        <th>PASS</th><th>FAIL</th><th>PARTIAL</th><th>N/Impl.</th>
+        <th>Bloqueado</th><th>N/Verif.</th><th>Total</th><th>Cobertura</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>{{ counts.get('PASS', 0) }}</td>
+        <td>{{ counts.get('FAIL', 0) }}</td>
+        <td>{{ counts.get('PARTIAL', 0) }}</td>
+        <td>{{ counts.get('NOT_IMPLEMENTED', 0) }}</td>
+        <td>{{ counts.get('BLOCKED', 0) }}</td>
+        <td>{{ counts.get('UNVERIFIABLE', 0) }}</td>
+        <td><b>{{ counts.get('total', report.results|length) }}</b></td>
+        <td><b>{{ "%.0f"|format(report.coverage * 100) }}%</b></td>
+      </tr>
+    </tbody>
+  </table>
+
+  <p>A decisão resulta da verificação autenticada da interface e da API, com recolha de evidência
+     por funcionalidade. Cada item é classificado segundo a escala PASS, FAIL, PARTIAL,
+     NOT_IMPLEMENTED, BLOCKED e UNVERIFIABLE.</p>
+
+  <h3>1.2 Escala de classificação</h3>
+  <table>
+    <thead><tr><th style="width:30%">Código</th><th>Significado</th></tr></thead>
+    <tbody>
+      <tr><td class="k">PASS</td><td>Requisito validado com sucesso.</td></tr>
+      <tr><td class="k">FAIL</td><td>Requisito em falta ou com funcionamento incorreto.</td></tr>
+      <tr><td class="k">PARTIAL</td><td>Requisito implementado apenas parcialmente.</td></tr>
+      <tr><td class="k">NOT_IMPLEMENTED</td><td>Requisito não implementado ou assinalado como indisponível.</td></tr>
+      <tr><td class="k">BLOCKED</td><td>Validação impedida por dependência externa.</td></tr>
+      <tr><td class="k">UNVERIFIABLE</td><td>Não verificável no âmbito da execução.</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section id="identificacao">
+  <h2>2. Identificação e âmbito</h2>
+
+  <h3>2.1 Ficha do documento</h3>
+  <table>
+    <tbody>
+      <tr><td class="k">Sistema avaliado</td><td>{{ report.system }}</td></tr>
+      <tr><td class="k">Referência da execução</td><td>{{ report.run_id }}</td></tr>
+      <tr><td class="k">Documento de requisitos</td><td>{{ report.requirements_ref or "Documento de requisitos" }}</td></tr>
+      <tr><td class="k">Atividades declaradas</td><td>{{ report.activities_ref or "Relatório de atividades" }}</td></tr>
+      <tr><td class="k">Data de execução</td><td>{{ report.executed_at or "—" }}</td></tr>
+      <tr><td class="k">Ambiente</td><td>{{ report.environment or "—" }}</td></tr>
+    </tbody>
+  </table>
+
+  <h3>2.2 Conformidade de referência</h3>
+  <p>O presente relatório confronta o sistema disponibilizado com o documento de requisitos
+     ({{ report.requirements_ref or "não identificado" }}) e com o relatório técnico de atividades
+     ({{ report.activities_ref or "não identificado" }}). As lacunas de âmbito e de implementação
+     constam dos resultados da secção 4 e do detalhe da secção 5.</p>
+</section>
+
+<section id="metodologia">
+  <h2>3. Metodologia de validação</h2>
+  <p>{{ report.methodology or "Execução autenticada em ambiente real: autenticação, navegação e verificação das funcionalidades, recolha de evidência e verificação de controlos de acesso." }}</p>
+  <p class="muted">Condições de execução: sessão autenticada; recolha de evidência por funcionalidade;
+     validação da proteção de endpoints e verificação de marcadores de indisponibilidade.</p>
+</section>
+
+<section class="page" id="resultados">
+  <h2>4. Resultados por funcionalidade</h2>
+  <table>
+    <thead>
+      <tr><th style="width:22%">ID</th><th>Funcionalidade</th><th style="width:16%">Veredito</th><th style="width:13%">Severidade</th></tr>
+    </thead>
+    <tbody>
+      {% for r in report.results %}
+      <tr>
+        <td>{{ r.case_id }}</td>
+        <td>{{ r.title }}</td>
+        <td><span class="v v-{{ r.verdict.value }}">{{ r.verdict.value }}</span></td>
+        <td>{{ sev.get(r.severity, r.severity) }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section class="page" id="detalhe">
+  <h2>5. Detalhe e evidências</h2>
+  {% for r in report.results %}
+  <div class="case">
+    <h3>5.{{ loop.index }} {{ r.case_id }} — {{ r.title }}</h3>
+    <table>
+      <tbody>
+        <tr>
+          <td class="k">Veredito</td>
+          <td><span class="v v-{{ r.verdict.value }}">{{ r.verdict.value }}</span></td>
+          <td class="k">Confiança / severidade</td>
+          <td>{{ "%.0f"|format(r.confidence * 100) }}% · {{ sev.get(r.severity, r.severity) }}</td>
+        </tr>
+        <tr><td class="k">Análise</td><td colspan="3">{{ r.reasoning }}</td></tr>
+        {% if r.outcomes %}
+        <tr>
+          <td class="k">Passos executados</td>
+          <td colspan="3">
+            {% for o in r.outcomes %}
+            <div><b>{{ o.step_index + 1 }}.</b> [{{ "OK" if o.ok else "FALHA" }}] <code>{{ o.step_type }}</code> — {{ o.detail }}</div>
+            {% endfor %}
+          </td>
+        </tr>
+        {% endif %}
+      </tbody>
+    </table>
+    {% if r.evidence %}
+    <table class="evidence">
+      {% for pair in r.evidence|batch(2) %}
+      <tr>
+        {% for ev in pair %}
+        <td{% if pair|length == 1 %} colspan="2"{% endif %}>
+          <img src="{{ evidence_base }}/{{ ev.path }}" alt="{{ ev.kind }}" loading="lazy" decoding="async" />
+          <div class="cap">{{ ev.note or ev.kind }} — {{ ev.path.split('/')[-1] }}</div>
+        </td>
+        {% endfor %}
+      </tr>
+      {% endfor %}
+    </table>
+    {% endif %}
+  </div>
+  {% endfor %}
+</section>
+
+<section class="page" id="recomendacoes">
+  <h2>6. Recomendações</h2>
+  {% if report.recommendations %}
+  <ul class="reco">
+    {% for item in report.recommendations %}<li>{{ item }}</li>{% endfor %}
+  </ul>
+  {% else %}
+  <p>Sem recomendações adicionais.</p>
+  {% endif %}
+</section>
+
+<section class="page" id="aprovacao">
+  <h2>7. Aprovação</h2>
+  <p>A aprovação confirma o alinhamento das partes quanto ao âmbito, aos requisitos e à decisão
+     de gatekeeping registada neste documento.</p>
+  <table class="sign">
+    <thead><tr><th>ENTIDADE / CLIENTE</th><th>REPRESENTANTE / GATEKEEPER</th><th>DESENVOLVEDOR</th></tr></thead>
+    <tbody>
+      <tr>
+        <td><b>Nome:</b> ______________________<br/><b>Assinatura:</b> __________________<br/><b>Data:</b> ____ / ____ / ______</td>
+        <td><b>Nome:</b> ______________________<br/><b>Assinatura:</b> __________________<br/><b>Data:</b> ____ / ____ / ______</td>
+        <td><b>Nome:</b> ______________________<br/><b>Assinatura:</b> __________________<br/><b>Data:</b> ____ / ____ / ______</td>
+      </tr>
+    </tbody>
+  </table>
+</section>
+</body>
+</html>

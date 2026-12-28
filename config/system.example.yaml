@@ -1,0 +1,12 @@
+name: "Sistema Exemplo"
+base_url: "https://sistema.exemplo.com"
+api_base: "https://sistema.exemplo.com/api"
+auth:
+  login_url: "https://sistema.exemplo.com/login"
+  username_field: "input[name=email]"
+  password_field: "input[name=password]"
+  submit_selector: "button[type=submit]"
+  authenticated_selector: "[data-testid=dashboard]"
+  success_selector: "[data-testid=dashboard]"
+  totp_field: ""
+  post_login_url: ""
