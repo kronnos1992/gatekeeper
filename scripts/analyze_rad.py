@@ -51,3 +51,4 @@ def dump(path, max_pages):
 
 if __name__ == "__main__":
     dump(sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 6)
+
