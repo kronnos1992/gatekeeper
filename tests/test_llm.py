@@ -21,8 +21,15 @@ def test_gemini_env_defaults(monkeypatch):
         "OPENAI_API_KEY",
         "GATEKEEPER_LLM_BASE_URL",
         "GATEKEEPER_LLM_MODEL",
+        "GATEKEEPER_LLM_PROVIDERS",
+        "GATEKEEPER_LLM_API_KEYS",
+        "GATEKEEPER_LLM_MODELS",
+        "GATEKEEPER_LLM_BASE_URLS",
+        "GATEKEEPER_LLM_FALLBACK_MODEL",
+        "GATEKEEPER_LLM_FALLBACK_BASE_URL",
     ):
         monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr("app.Models.config._load_dotenv", lambda _root: None)
     monkeypatch.setenv("GEMINI_API_KEY", "test-placeholder-key")
     env = load_env()
     assert env.llm_api_key == "test-placeholder-key"
@@ -69,13 +76,24 @@ def test_gemini_key_not_sent_to_openai_when_both_keys_present(monkeypatch):
         "OPENAI_API_KEY",
         "GATEKEEPER_LLM_BASE_URL",
         "GATEKEEPER_LLM_MODEL",
+        "GATEKEEPER_LLM_PROVIDERS",
+        "GATEKEEPER_LLM_API_KEYS",
+        "GATEKEEPER_LLM_MODELS",
+        "GATEKEEPER_LLM_BASE_URLS",
+        "GATEKEEPER_LLM_FALLBACK_MODEL",
+        "GATEKEEPER_LLM_FALLBACK_BASE_URL",
     ):
         monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr("app.Models.config._load_dotenv", lambda _root: None)
     monkeypatch.setenv("GEMINI_API_KEY", "gem-key")
     monkeypatch.setenv("OPENAI_API_KEY", "oai-key")
     env = load_env()
     assert env.llm_api_key == "gem-key"
     assert "generativelanguage.googleapis.com" in env.llm_base_url
+    # quando ambas existem e são distintas, OpenAI entra como fallback (não como primário)
+    assert len(env.llm_providers) == 2
+    assert env.llm_providers[0].base_url == env.llm_base_url
+    assert "api.openai.com" in env.llm_providers[1].base_url
 
 
 def test_llm_does_not_retry_permanent_401():
@@ -160,3 +178,39 @@ def test_gemini_rotates_model_automatically_on_429():
     # Simulate cooldown expiry on gemini-3.5-flash-lite so rotation can recover after 1-min RPM limit
     client._cooldown_until["gemini-3.5-flash-lite"] = 0.0
     assert client._next_gemini_model(429) == "gemini-3.5-flash-lite"
+
+def test_llm_falls_back_to_next_provider_on_quota():
+    calls: list[tuple[str, str]] = []
+
+    class FakeClient:
+        def __init__(self, base_url):
+            self.base_url = base_url
+
+        async def post(self, url: str, json: dict):
+            calls.append((self.base_url, json["model"]))
+            if "generativelanguage.googleapis.com" in self.base_url:
+                return SimpleNamespace(status_code=429, headers={})
+            return SimpleNamespace(
+                status_code=200,
+                headers={},
+                raise_for_status=lambda: None,
+                json=lambda: {"choices": [{"message": {"content": '{"ok": true}'}}]},
+            )
+
+        async def aclose(self):
+            return None
+
+    client = LLMClient(
+        providers=[
+            {"api_key": "gem", "model": "gemini-3.5-flash-lite", "base_url": "https://generativelanguage.googleapis.com/v1beta/openai"},
+            {"api_key": "oai", "model": "gpt-4o-mini", "base_url": "https://api.openai.com/v1"},
+        ]
+    )
+    # swap real httpx clients for fakes
+    for p in client._providers:
+        p["client"] = FakeClient(p["base_url"])
+
+    data = asyncio.run(client._complete_json("sys", "usr", attempts=4))
+    assert data == {"ok": True}
+    assert ("https://api.openai.com/v1", "gpt-4o-mini") in calls
+    assert any("generativelanguage.googleapis.com" in b for b, _ in calls)

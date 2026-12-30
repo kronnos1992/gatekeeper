@@ -129,6 +129,10 @@ def test_run_pipeline_preserves_original_pdf_names(tmp_path, monkeypatch):
                 "obs",
             )
 
+        async def run_agent_case(self, case: TestCase, llm=None, **kwargs):
+            outcomes, evidence, observed = await self.run_case(case)
+            return outcomes, evidence, observed, {"verdict": "PASS", "confidence": 0.9, "reasoning": "ok"}
+
     async def fake_pdf(run_dir: Path) -> Path:
         p = run_dir / "report.pdf"
         p.write_bytes(b"%PDF-1.4")
@@ -142,9 +146,14 @@ def test_run_pipeline_preserves_original_pdf_names(tmp_path, monkeypatch):
     monkeypatch.setattr(ingest_mod, "extract_text", lambda _p: "1. Login\nfaz login")
     monkeypatch.setattr(runner, "render_pdf", fake_pdf)
     monkeypatch.setattr(config_mod, "_load_dotenv", lambda _root: None)
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    monkeypatch.delenv("GATEKEEPER_LLM_API_KEY", raising=False)
+    for k in (
+        "GEMINI_API_KEY", "OPENAI_API_KEY", "GATEKEEPER_LLM_API_KEY",
+        "GATEKEEPER_LLM_BASE_URL", "GATEKEEPER_LLM_MODEL",
+        "GATEKEEPER_LLM_PROVIDERS", "GATEKEEPER_LLM_API_KEYS",
+        "GATEKEEPER_LLM_MODELS", "GATEKEEPER_LLM_BASE_URLS",
+        "GATEKEEPER_LLM_FALLBACK_MODEL", "GATEKEEPER_LLM_FALLBACK_BASE_URL",
+    ):
+        monkeypatch.delenv(k, raising=False)
 
     async def flow() -> None:
         state = await store.create("Manual_Requisitos_v2.pdf", "Atividades_Dez.pdf")

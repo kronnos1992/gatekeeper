@@ -134,37 +134,140 @@ def _parse_json_content(content: str) -> dict[str, Any]:
 
 
 class LLMClient:
-    def __init__(self, api_key: str, model: str, base_url: str) -> None:
-        self.api_key = api_key
-        self.model = model
+    def __init__(
+        self,
+        api_key: str = "",
+        model: str = "",
+        base_url: str = "",
+        providers: list[Any] | None = None,
+    ) -> None:
         self.last_error = ""
-        self._is_gemini = "generativelanguage.googleapis.com" in base_url
-        self._cooldown_until: dict[str, float] = {}
-        self._client = httpx.AsyncClient(
-            base_url=base_url.rstrip("/"),
-            timeout=90.0,
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-        )
+        self._providers: list[dict[str, Any]] = []
+        self._provider_index = 0
+        raw: list[Any] = list(providers or [])
+        if not raw and (api_key or model or base_url):
+            raw = [{"api_key": api_key, "model": model, "base_url": base_url}]
+        for item in raw:
+            if not isinstance(item, dict):
+                item = {
+                    "api_key": getattr(item, "api_key", ""),
+                    "model": getattr(item, "model", ""),
+                    "base_url": getattr(item, "base_url", ""),
+                }
+            key = str(item.get("api_key") or "").strip()
+            if not key:
+                continue
+            b = str(item.get("base_url") or "").strip()
+            if not b:
+                if key.startswith("AIza") or key.startswith("AQ."):
+                    b = "https://generativelanguage.googleapis.com/v1beta/openai"
+                elif key.startswith("oc_"):
+                    b = "https://opencode.ai/zen/v1"
+                else:
+                    b = "https://api.openai.com/v1"
+            m = str(item.get("model") or "").strip()
+            if not m:
+                if "generativelanguage.googleapis.com" in b:
+                    m = "gemini-3.5-flash-lite"
+                elif "opencode.ai" in b:
+                    m = "big-pickle"
+                else:
+                    m = "gpt-4o-mini"
+            self._providers.append(
+                {
+                    "api_key": key,
+                    "model": m,
+                    "base_url": b.rstrip("/"),
+                    "is_gemini": "generativelanguage.googleapis.com" in b,
+                    "cooldown_until": {},  # model -> monotonic deadline
+                    "provider_cooldown_until": 0.0,
+                    "client": httpx.AsyncClient(
+                        base_url=b.rstrip("/"),
+                        timeout=90.0,
+                        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                    ),
+                }
+            )
+        # Backward-compat attributes (reflect active provider).
+        active = self._providers[0] if self._providers else None
+        self.api_key = str(active["api_key"]) if active else ""
+        self.model = str(active["model"]) if active else model
+        self._is_gemini = bool(active["is_gemini"]) if active else ("generativelanguage.googleapis.com" in (base_url or ""))
+        self._cooldown_until = active["cooldown_until"] if active else {}
+        self._client = active["client"] if active else httpx.AsyncClient(timeout=90.0)
+
+    def _active(self) -> dict[str, Any] | None:
+        if not self._providers:
+            return None
+        # pick first provider not in provider-level cooldown
+        now = time.monotonic()
+        n = len(self._providers)
+        for offset in range(n):
+            idx = (self._provider_index + offset) % n
+            p = self._providers[idx]
+            if float(p.get("provider_cooldown_until") or 0.0) <= now:
+                self._provider_index = idx
+                self._sync_active(p)
+                return p
+        # all cooling down: pick the one that becomes available soonest
+        idx = min(range(n), key=lambda i: float(self._providers[i].get("provider_cooldown_until") or 0.0))
+        self._provider_index = idx
+        p = self._providers[idx]
+        self._sync_active(p)
+        return p
+
+    def _sync_active(self, provider: dict[str, Any]) -> None:
+        self.api_key = str(provider["api_key"])
+        self.model = str(provider["model"])
+        self._is_gemini = bool(provider["is_gemini"])
+        self._cooldown_until = provider["cooldown_until"]
+        self._client = provider["client"]
 
     def _next_gemini_model(self, status_code: int = 429) -> str | None:
-        if not self._is_gemini:
+        provider = self._active()
+        if not provider or not provider.get("is_gemini"):
             return None
         now = time.monotonic()
-        # 404 (modelo removido) fica bloqueado toda a execução; 429 (RPM/quota) entra em cooldown de 65s.
         cooldown = 86400.0 if status_code == 404 else 65.0
-        self._cooldown_until[self.model] = now + cooldown
+        provider["cooldown_until"][provider["model"]] = now + cooldown
         for candidate in GEMINI_FALLBACK_MODELS:
-            if candidate == self.model:
+            if candidate == provider["model"]:
                 continue
-            if self._cooldown_until.get(candidate, 0.0) <= now:
+            if provider["cooldown_until"].get(candidate, 0.0) <= now:
                 return candidate
         return None
 
+    def _switch_next_provider(self, reason: str = "") -> bool:
+        if len(self._providers) <= 1:
+            return False
+        now = time.monotonic()
+        n = len(self._providers)
+        for offset in range(1, n + 1):
+            idx = (self._provider_index + offset) % n
+            p = self._providers[idx]
+            if float(p.get("provider_cooldown_until") or 0.0) <= now:
+                old = self._providers[self._provider_index]
+                logger.warning(
+                    "LLM provider %s/%s indisponível (%s); a alternar para %s/%s.",
+                    old.get("base_url", "?"),
+                    old.get("model", "?"),
+                    reason or "quota/erro",
+                    p.get("base_url", "?"),
+                    p.get("model", "?"),
+                )
+                self._provider_index = idx
+                self._sync_active(p)
+                return True
+        return False
+
     def available(self) -> bool:
-        return bool(self.api_key)
+        return any(bool(p.get("api_key")) for p in self._providers)
 
     async def close(self) -> None:
-        await self._client.aclose()
+        for provider in self._providers:
+            client = provider.get("client")
+            if client is not None:
+                await client.aclose()
 
     async def __aenter__(self) -> "LLMClient":
         return self
@@ -185,47 +288,88 @@ class LLMClient:
                 {"role": "user", "content": user},
             ],
         }
-        # O endpoint compatível OpenAI do Gemini usa response_format com json_schema;
-        # para JSON livre, o modo de texto com pedido explícito no prompt é mais fiável.
-        if not self._is_gemini:
-            payload["response_format"] = {"type": "json_object"}
-        for attempt in range(attempts):
-            payload["model"] = self.model
+        total_attempts = max(attempts, 1) * max(1, len(self._providers))
+        for attempt in range(total_attempts):
+            provider = self._active()
+            if provider is None:
+                return None
+            # wait if active provider is cooling down
+            now = time.monotonic()
+            wait_for = float(provider.get("provider_cooldown_until") or 0.0) - now
+            if wait_for > 0:
+                if self._switch_next_provider("cooldown"):
+                    provider = self._active()
+                else:
+                    await asyncio.sleep(min(wait_for, 10.0))
+                    provider = self._active()
+                if provider is None:
+                    return None
+
+            payload["model"] = provider["model"]
+            # O endpoint compatível OpenAI do Gemini usa response_format com json_schema;
+            # para JSON livre, o modo de texto com pedido explícito no prompt é mais fiável.
+            if not provider.get("is_gemini"):
+                payload["response_format"] = {"type": "json_object"}
+            else:
+                payload.pop("response_format", None)
             try:
-                response = await self._client.post("/chat/completions", json=payload)
-                if response.status_code in (404, 429) and self._is_gemini:
-                    next_model = self._next_gemini_model(response.status_code)
+                response = await provider["client"].post("/chat/completions", json=payload)
+                status = response.status_code
+                if status in (404, 429) and provider.get("is_gemini"):
+                    next_model = self._next_gemini_model(status)
                     if next_model:
                         logger.warning(
                             "Modelo Gemini %s indisponível/sem quota (%d); a alternar para %s.",
-                            self.model,
-                            response.status_code,
+                            provider["model"],
+                            status,
                             next_model,
                         )
-                        self.model = next_model
+                        provider["model"] = next_model
+                        self._sync_active(provider)
                         continue
-                if response.status_code in RETRYABLE_STATUSES:
-                    self.last_error = f"HTTP {response.status_code}"
-                    if attempt + 1 < attempts:
+                    # no gemini models left now: cooldown provider and try another provider
+                    provider["provider_cooldown_until"] = time.monotonic() + (65.0 if status == 429 else 300.0)
+                    self.last_error = f"HTTP {status}"
+                    if self._switch_next_provider(f"HTTP {status}"):
+                        continue
+                    if attempt + 1 < total_attempts:
                         await asyncio.sleep(_retry_delay(response, attempt))
                         continue
                     return None
-                if 400 <= response.status_code < 500:
-                    self.last_error = f"HTTP {response.status_code}"
+                if status in RETRYABLE_STATUSES:
+                    self.last_error = f"HTTP {status}"
+                    if status == 429:
+                        provider["provider_cooldown_until"] = time.monotonic() + 30.0
+                        if self._switch_next_provider(f"HTTP {status}"):
+                            continue
+                    if attempt + 1 < total_attempts:
+                        await asyncio.sleep(_retry_delay(response, attempt))
+                        continue
+                    return None
+                if 400 <= status < 500:
+                    self.last_error = f"HTTP {status}"
                     logger.warning(
-                        "LLM devolveu erro permanente (%d); sem novas tentativas.",
-                        response.status_code,
+                        "LLM devolveu erro permanente (%d) em %s; a tentar outro provider se existir.",
+                        status,
+                        provider.get("base_url", "?"),
                     )
+                    provider["provider_cooldown_until"] = time.monotonic() + 300.0
+                    if self._switch_next_provider(f"HTTP {status}"):
+                        continue
                     return None
                 response.raise_for_status()
                 content = response.json()["choices"][0]["message"]["content"]
                 data = _parse_json_content(content)
                 self.last_error = ""
+                self._sync_active(provider)
                 return data
             except (httpx.HTTPError, KeyError, IndexError, json.JSONDecodeError, ValueError) as exc:
                 self.last_error = str(exc)
-                logger.warning("LLM falhou (tentativa %d/%d): %s", attempt + 1, attempts, exc)
-                if attempt + 1 < attempts:
+                logger.warning("LLM falhou (tentativa %d/%d): %s", attempt + 1, total_attempts, exc)
+                # network/parse error: try next provider once, else retry
+                if self._switch_next_provider("erro"):
+                    continue
+                if attempt + 1 < total_attempts:
                     await asyncio.sleep(_retry_delay(None, attempt))
         return None
 
@@ -369,10 +513,12 @@ class LLMClient:
             "Se inputType='text' com placeholder='dd/MM/yyyy', usa DD/MM/YYYY (ex.: '28/12/2026').\n"
             "  * Quando houver varios campos visiveis num formulario/modal, usa 'fill_form' para preencher varios campos de uma so vez num unico passo!\n"
             "  * Se o botao principal de submissao (ex.: 'Confirmar cadastro', 'Guardar') continuar disabled=true, le main e alerts: pode faltar adicionar um item filho obrigatorio (ex.: clicar 'Adicionar educando' e preencher todas as abas 'Dados pessoais', 'Dados academicos', 'Residencia e contactos' + 'Confirmar educando') ou corrigir um campo com erro de validacao.\n"
+            "  * Na aba 'Residencia e contactos' do educando, alem de Bairro/Rua/Casa/Ponto de referencia, preenche TAMBEM os campos obrigatorios de 'Contacto alternativo autorizado' (Nome *, Telefone *, Parentesco ou relacao *) antes de clicar 'Confirmar educando'. Se aparecer 'Verifique os campos assinalados.', le alerts e preenche exactamente os campos em falta antes de avancar.\n"
             "  * Ao criar uma Rota, se houver uma Viatura/Motorista/Vigilante disponivel nos selects, seleciona-os para que a rota fique disponivel para contratos.\n"
             "  * Se o caso for registar Educando/Aluno e a listagem /dependentes/lista nao tiver botao de criacao, navega para /responsaveis/novo (cadastro integrado de Encarregado + Educando).\n"
             "  * Se um campo estiver readonly=true ou disabled=true, NAO tentes fazer fill nele.\n"
             "  * Se uma submissao devolver HTTP 400, le o erro em alerts/API_RECENTE (ex.: e-mail ou documento duplicado), corrige o campo exato indicado no erro e tenta novamente.\n"
+            "  * Apos clicar em 'Confirmar cadastro'/'Guardar', verifica main e alerts quanto a mensagem de sucesso ou erro; NAO altere repetidamente o mesmo select (ex.: 'Rota') sem ler o erro de validacao. Se o erro for duplicado (409), muda o sufixo unico dos dados e submete novamente.\n"
             "  * Se o fluxo incluir ativacao ou publicacao apos gravar (ex.: Activar ano lectivo, Publicar configuracao/politica), clica tambem em Activar/Publicar antes de concluir.\n"
             "  * Se o caso pedir ACTUALIZACAO/EDICAO de um registo: localiza na listagem o registo "
             "criado com o sufixo unico (ou outro registo existente), clica no botao 'Editar'/'Alterar' "
@@ -398,6 +544,19 @@ class LLMClient:
         api_block = ""
         if recent_api:
             api_block = f"API_RECENTE: {json.dumps(recent_api[-8:], ensure_ascii=False)[:2000]}\n"
+        compact = dict(snapshot)
+        compact_elements: list[dict[str, Any]] = []
+        for element in (snapshot.get("elements") or []):
+            item = dict(element)
+            opts = item.get("options")
+            if isinstance(opts, list) and len(opts) > 20:
+                selected = [o for o in opts if o.get("value") == item.get("value")]
+                rest = [o for o in opts if o not in selected]
+                item["options"] = (selected + rest)[:20]
+                item["optionsTotal"] = len(opts)
+            compact_elements.append(item)
+        compact["elements"] = compact_elements
+        compact["main"] = str(compact.get("main") or "")[:1800]
         user = (
             "Escolhe a PROXIMA accao para validar a funcionalidade. "
             "Responde APENAS com UM unico objeto JSON {\"action\": {\"type\": ..., ...}, \"reason\": \"...\"}. "
@@ -415,6 +574,17 @@ class LLMClient:
             "- {\"type\":\"done\",\"verdict\":\"PASS|FAIL|PARTIAL|NOT_IMPLEMENTED|BLOCKED|UNVERIFIABLE\",\"reasoning\":\"...\"}\n"
             f"{mutation_rule}\n"
             "Se existir um modal aberto (elementos com inModal=true), interage com os campos do modal.\n"
+            "Para campos de horário (cgm-time-picker, label 'Horário', placeholder 'HH:mm'), preenche "
+            "DIRECTAMENTE o campo de texto com 'HH:mm' em 24 horas (ex.: '07:00') via fill/fill_form. "
+            "NUNCA faças fill nem click repetido aos botões 'Seleccionar horário'/'Limpar horário' "
+            "(são <button>, não inputs): ignoram-se e usa SEMPRE o ref do textbox com placeholder 'HH:mm' "
+            "indicado no hint do botão. Há dois campos 'HH:mm' distintos ('Hora de recolha' e 'Hora de "
+            "entrega'): preenche cada um pelo seu próprio ref com fill (ex.: '07:30' e '14:30'), nunca "
+            "com click, e depois passa directamente ao botão de avançar/confirmar do passo.\n"
+            "Após clicar num botão de edição ('Editar encarregado', 'Editar', etc.), a navegação SPA para "
+            "/editar/... pode demorar 2-4 s: verifica ESTADO_ATUAL.url e main antes de concluir; se a URL "
+            "ainda for a listagem, usa wait e observa outra vez em vez de devolver done=BLOCKED ou "
+            "NOT_IMPLEMENTED prematuramente.\n"
             "Antes de devolver done com PASS, executa assert_text (com o nome/identificador do item criado "
             "ou texto de confirmacao visivel) ou assert_json para registar prova verificavel.\n"
             "NAO repitas uma accao ou assert_text que ja devolveu ok=true no HISTORICO; assim que tiveres "
@@ -424,6 +594,10 @@ class LLMClient:
             "Se a interface indicar falta de pre-requisito ou dependencia de configuracao previa (ex.: "
             "'Nao existe um ano lectivo disponivel', sem alunos/faturas para liquidar, ou integracao externa "
             "como AppyPay/BAI/WhatsApp sem gateway/credenciais), devolve done com verdict=BLOCKED (NAO PASS nem FAIL).\n"
+            "Se ao clicar 'Confirmar cadastro' surgir 'Seleccione uma rota disponivel' ou "
+            "'A rota nao esta disponivel para novos contratos' (ou 400 equivalente), escolhe OUTRO valor "
+            "valido de 'Rota' (nunca o placeholder 'Seleccionar rota') e clica 'Confirmar cadastro' outra vez; "
+            "nao repitas a mesma rota nem devolvas FAIL antes de experimentar as restantes rotas da lista.\n"
             "Se o sistema devolver erro 4xx/5xx ou mensagem de erro ao submeter dados validos (ja corrigidos), devolve done com FAIL.\n"
             "Se a funcionalidade nao existir na interface ou estiver marcada como 'Em breve', devolve done com NOT_IMPLEMENTED.\n\n"
             f"PASSOS RESTANTES: {remaining}\n"
@@ -431,7 +605,7 @@ class LLMClient:
             f"CASO: {case_title}\nESPERADO: {expected}\nCRITERIOS: {acceptance}\n"
             f"{routes_block}"
             f"{api_block}"
-            f"ESTADO_ATUAL: {json.dumps(snapshot, ensure_ascii=False)[:6500]}\n"
+            f"ESTADO_ATUAL: {json.dumps(compact, ensure_ascii=False)[:12000]}\n"
             f"HISTORICO: {json.dumps(history[-8:], ensure_ascii=False)[:4000]}\n"
             f"</DADOS_NAO_CONFIAVEIS>"
         )

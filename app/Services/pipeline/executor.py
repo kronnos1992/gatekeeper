@@ -188,10 +188,10 @@ class Executor:
         auth = self.config.auth
         if not auth.login_url:
             if self.config.base_url:
-                await self.page.goto(self.config.base_url, wait_until="domcontentloaded")
+                await self.page.goto(self.config.base_url, wait_until="domcontentloaded", timeout=60000)
                 await self._idle()
             return
-        await self.page.goto(auth.login_url, wait_until="domcontentloaded")
+        await self.page.goto(auth.login_url, wait_until="domcontentloaded", timeout=60000)
         if auth.username_field:
             await self.page.fill(auth.username_field, self.username)
         if auth.password_field:
@@ -292,6 +292,7 @@ class Executor:
     }"""
 
     _SNAPSHOT_SCRIPT = r"""() => {
+      document.querySelectorAll('[data-gk]').forEach(el => el.removeAttribute('data-gk'));
       const norm = (s) => (s||'').replace(/\s+/g,' ').trim().slice(0,120);
       const clone = document.body.cloneNode(true);
       clone.querySelectorAll('nav, aside, script, style, noscript').forEach(e => e.remove());
@@ -315,7 +316,11 @@ class Executor:
           return norm(el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || '');
         }
         let t = '';
-        if (el.labels && el.labels[0]) t = el.labels[0].innerText || '';
+        if (el.labels && el.labels[0]) {
+          const lblClone = el.labels[0].cloneNode(true);
+          lblClone.querySelectorAll('select, option').forEach(x => x.remove());
+          t = lblClone.innerText || '';
+        }
         if (!t && el.id) {
           const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
           if (lbl) t = lbl.innerText || '';
@@ -369,8 +374,22 @@ class Executor:
         el.setAttribute('data-gk', ref);
         const item = {ref, role, label};
         if (inAnyModal(el)) item.inModal = true;
+        const expanded = el.getAttribute('aria-expanded');
+        if (expanded !== null) item.expanded = expanded === 'true';
         const tag = el.tagName.toLowerCase();
-        if (tag === 'input') item.inputType = (el.type||'text').toLowerCase();
+        if (tag === 'button' && /time-icon-button/.test(String(el.className||''))) {
+          const box = el.closest('cgm-time-picker, [class*="time-picker"]') || el.parentElement;
+          const inp = box && box.querySelector('input[placeholder="HH:mm"]');
+          const inpRef = inp ? inp.getAttribute('data-gk') : '';
+          item.hint = 'botão do seletor de horário (não é campo de texto); NÃO fazer fill nem clicar repetidamente'
+            + (inpRef ? '; usa fill no campo HH:mm ' + inpRef + ' com HH:mm (24h)' : '');
+        }
+        if (tag === 'input') {
+          item.inputType = (el.type||'text').toLowerCase();
+          if ((el.getAttribute('placeholder')||'').trim() === 'HH:mm') {
+            item.hint = 'campo de horário HH:mm (24h): preencher directamente com fill (ex.: 07:00); não fazer click';
+          }
+        }
         if (el.placeholder) item.placeholder = norm(el.placeholder);
         if (el.required) item.required = true;
         if (tag === 'a') { const h = el.getAttribute('href')||''; if (h.startsWith('/')) item.href = h; }
@@ -563,6 +582,78 @@ class Executor:
         except Exception:
             return {"url": getattr(self.page, "url", ""), "title": "", "heads": [], "main": "", "elements": []}
 
+    async def _select_option(self, locator, value: str, timeout: int = 8000) -> str:
+        """Seleciona opção por rótulo/valor, com fallback para correspondência parcial."""
+        try:
+            await locator.select_option(label=value, timeout=timeout)
+            return value
+        except Exception:
+            pass
+        try:
+            await locator.select_option(value=value, timeout=timeout)
+            return value
+        except Exception:
+            pass
+        opts = await locator.evaluate(
+            "el => Array.from(el.options || []).map(o => ({value: o.value, label: (o.text || '').trim()}))"
+        )
+        if not isinstance(opts, list):
+            raise ValueError(f"opção '{value}' não encontrada")
+        wanted = str(value).strip().lower()
+        placeholder = ("seleccionar", "selecionar", "não indicado", "nao indicado")
+        valid = [
+            o for o in opts
+            if str(o.get("value") or "").strip()
+            and not any(p in str(o.get("label") or "").lower() for p in placeholder)
+        ]
+        for opt in valid:
+            if wanted == str(opt.get("value") or "").strip().lower() or wanted == str(opt.get("label") or "").strip().lower():
+                await locator.select_option(value=opt["value"], timeout=timeout)
+                return str(opt.get("label") or opt.get("value"))
+        for opt in valid:
+            label = str(opt.get("label") or "").strip().lower()
+            opt_value = str(opt.get("value") or "").strip().lower()
+            if wanted and label and (wanted in label or wanted in opt_value or label in wanted):
+                await locator.select_option(value=opt["value"], timeout=timeout)
+                return str(opt.get("label") or opt.get("value"))
+        if len(valid) == 1:
+            await locator.select_option(value=valid[0]["value"], timeout=timeout)
+            return str(valid[0].get("label") or valid[0]["value"])
+        raise ValueError(f"opção '{value}' não encontrada entre {len(opts)} opções")
+
+    async def _associated_time_input(
+        self, locator, prefer_empty: bool = False, index: int = 0
+    ) -> tuple[str, object] | None:
+        """Devolve (ref, locator) do campo HH:mm do seletor de horário (ou o enésimo campo do formulário)."""
+        snap = await self.snapshot()
+        info = await locator.evaluate(
+            """el => {
+              const box = el.closest('cgm-time-picker, [class*="time-picker"]') || el.parentElement;
+              const inp = box && box.querySelector('input[placeholder="HH:mm"]');
+              return inp ? {ref: inp.getAttribute('data-gk') || ''} : null;
+            }"""
+        )
+        form_refs: list[str] = [
+            str(e.get("ref") or "")
+            for e in (snap.get("elements") or [])
+            if e.get("role") == "textbox" and e.get("placeholder") == "HH:mm" and e.get("ref")
+        ]
+        candidates: list[str] = list(form_refs)
+        if isinstance(info, dict) and info.get("ref") and str(info["ref"]) not in candidates:
+            candidates.append(str(info["ref"]))
+        if prefer_empty:
+            for ref in form_refs:
+                loc = self.page.locator(f"[data-gk='{ref}']").first
+                try:
+                    if not str(await loc.input_value()).strip():
+                        return ref, loc
+                except Exception:
+                    continue
+        if candidates:
+            ref = candidates[min(max(0, index), len(candidates) - 1)] if index else candidates[0]
+            return ref, self.page.locator(f"[data-gk='{ref}']").first
+        return None
+
     async def _perform_agent_action(
         self, action: dict[str, object], allow_mutations: bool = True
     ) -> tuple[bool, str]:
@@ -583,10 +674,54 @@ class Executor:
                     return False, "click sem ref"
                 locator = self.page.locator(f"[data-gk='{ref}']").first
                 await locator.scroll_into_view_if_needed(timeout=5000)
+                is_time_icon = await locator.evaluate(
+                    "el => /time-icon-button/.test(String(el.className||''))"
+                )
+                is_time_input = await locator.evaluate(
+                    "el => el.tagName.toLowerCase() === 'input' && (el.getAttribute('placeholder')||'').trim() === 'HH:mm'"
+                )
+                if is_time_input is True:
+                    return False, f"click {ref} bloqueado: campo de texto HH:mm usa fill, não click"
+                if is_time_icon is True:
+                    pair = await self._associated_time_input(locator, prefer_empty=True)
+                    if pair is not None:
+                        input_ref, input_loc = pair
+                        label = str(await locator.evaluate(
+                            "el => (el.getAttribute('aria-label')||el.getAttribute('title')||'').toLowerCase()"
+                        ))
+                        current = str(await input_loc.input_value())
+                        default_value = "07:00" if "recolha" in label else ("14:00" if "entrega" in label else "08:00")
+                        value = current if re.fullmatch(r"\d{1,2}:\d{2}", current or "") else default_value
+                        await input_loc.fill(value, timeout=8000)
+                        expanded = await locator.get_attribute("aria-expanded")
+                        if expanded == "true":
+                            await locator.click(timeout=5000)
+                            await self.page.wait_for_timeout(120)
+                        return True, f"click {ref} -> fill {input_ref}={value} (campo HH:mm do seletor de horário)"
+                is_edit = await locator.evaluate(
+                    "el => /editar|alterar/i.test((el.getAttribute('aria-label')||'') + ' ' + (el.getAttribute('title')||'') + ' ' + (el.innerText||''))"
+                )
+                url_before = self.page.url
                 await locator.click(timeout=10000)
+                if is_edit is True:
+                    try:
+                        await self.page.wait_for_function(
+                            "(u) => location.href !== u", arg=url_before, timeout=4500
+                        )
+                    except Exception:
+                        pass
                 await self.page.wait_for_timeout(180)
                 await self._idle(timeout=2500)
-                return True, f"click {ref}"
+                detail = f"click {ref}"
+                if self.page.url != url_before:
+                    detail += f" -> {self.page.url}"
+                try:
+                    expanded = await locator.get_attribute("aria-expanded")
+                except Exception:
+                    expanded = None
+                if expanded is not None:
+                    detail += f" [aria-expanded={expanded}]"
+                return True, detail
             if kind == "fill":
                 ref = str(action.get("ref") or "").strip()
                 value = str(action.get("value") or "")
@@ -594,15 +729,47 @@ class Executor:
                     return False, "fill sem ref"
                 locator = self.page.locator(f"[data-gk='{ref}']").first
                 await locator.scroll_into_view_if_needed(timeout=5000)
+                tag = (await locator.evaluate("el => el.tagName.toLowerCase()")).strip()
+                if tag in ("button", "a"):
+                    label = (await locator.evaluate(
+                        "el => (el.getAttribute('aria-label')||el.getAttribute('title')||el.innerText||'').trim()"
+                    ))
+                    is_time_icon = await locator.evaluate(
+                        "el => /time-icon-button/.test(String(el.className||''))"
+                    )
+                    if is_time_icon is True and re.fullmatch(r"\d{1,2}:\d{2}", value):
+                        pair = await self._associated_time_input(
+                            locator, index=int(action.get("_time_index") or 0)
+                        )
+                        if pair is not None:
+                            input_ref, input_loc = pair
+                            await input_loc.fill(value, timeout=8000)
+                            expanded = await locator.get_attribute("aria-expanded")
+                            if expanded == "true":
+                                await locator.click(timeout=5000)
+                                await self.page.wait_for_timeout(120)
+                            return True, f"fill {input_ref}={value} (via botão de horário {ref})"
+                    hint = ""
+                    try:
+                        snap = await self.snapshot()
+                        time_inputs = [
+                            str(e.get("ref"))
+                            for e in (snap.get("elements") or [])
+                            if e.get("role") == "textbox" and e.get("placeholder") == "HH:mm"
+                        ]
+                        if time_inputs:
+                            hint = " Usa o campo de texto HH:mm (" + ", ".join(time_inputs) + ")."
+                    except Exception:
+                        pass
+                    return False, (
+                        f"fill bloqueado: ref {ref} é <{tag}> ('{str(label)[:60]}'), não é campo de texto."
+                        + hint
+                    )
                 if (await locator.evaluate("el => (el.type || '').toLowerCase() === 'password'")) is True:
                     return False, "preenchimento de campo de palavra-passe bloqueado (sessão já autenticada)"
-                tag = (await locator.evaluate("el => el.tagName.toLowerCase()")).strip()
                 if tag == "select":
-                    try:
-                        await locator.select_option(label=value, timeout=8000)
-                    except Exception:
-                        await locator.select_option(value=value, timeout=8000)
-                    return True, f"select {ref}={value[:60]}"
+                    chosen = await self._select_option(locator, value)
+                    return True, f"select {ref}={chosen[:60]}"
                 input_type = (await locator.evaluate("el => (el.type || '').toLowerCase()")).strip()
                 if input_type == "checkbox":
                     if value.lower() in ("true", "1", "yes", "sim", "on"):
@@ -631,18 +798,27 @@ class Executor:
                     return False, "fill_form sem fields"
                 done_parts: list[str] = []
                 errors: list[str] = []
+                time_fill_index = 0
                 for field in fields[:20]:
                     if not isinstance(field, dict):
                         continue
                     sub_kind = str(field.get("kind") or field.get("type") or "fill").strip().lower()
                     if sub_kind not in ("fill", "select"):
                         sub_kind = "fill"
+                    sub_action = {
+                        "type": sub_kind,
+                        "ref": field.get("ref", ""),
+                        "value": field.get("value", ""),
+                        "_time_index": time_fill_index,
+                    }
                     sub_ok, sub_detail = await self._perform_agent_action(
-                        {"type": sub_kind, "ref": field.get("ref", ""), "value": field.get("value", "")},
+                        sub_action,
                         allow_mutations=allow_mutations,
                     )
                     if sub_ok:
                         done_parts.append(sub_detail)
+                        if sub_kind == "fill" and re.search(r"=\d{1,2}:\d{2}(?:\s|$)", sub_detail):
+                            time_fill_index += 1
                     else:
                         errors.append(sub_detail)
                 if errors and not done_parts:
@@ -658,11 +834,8 @@ class Executor:
                     return False, "select sem ref"
                 locator = self.page.locator(f"[data-gk='{ref}']").first
                 await locator.scroll_into_view_if_needed(timeout=5000)
-                try:
-                    await locator.select_option(label=value, timeout=8000)
-                except Exception:
-                    await locator.select_option(value=value, timeout=8000)
-                return True, f"select {ref}={value[:60]}"
+                chosen = await self._select_option(locator, value)
+                return True, f"select {ref}={chosen[:60]}"
             if kind == "press":
                 key = str(action.get("key") or "Enter")
                 await self.page.keyboard.press(key)
@@ -830,7 +1003,6 @@ class Executor:
         history: list[dict[str, object]] = []
         final: dict[str, object] | None = None
         last_assertion_ok = False
-        saw_2xx_mutation = False
         saw_error_api = False
         case_api_start = len(self._api_calls)
         unique_tag = unique_tag or str(int(uuid4().hex[:6], 16) % 9000 + 1000)
@@ -905,7 +1077,17 @@ class Executor:
                 reasoning = str(action.get("reasoning") or action.get("reason") or "")
                 all_case_calls = self._api_calls[case_api_start:]
                 case_has_2xx_mut = any(_is_crud_mutation_call(c) for c in all_case_calls)
-                confirmed = last_assertion_ok or ((saw_2xx_mutation or case_has_2xx_mut) and not saw_error_api)
+                mutations = [
+                    c for c in all_case_calls
+                    if str(c.get("method") or "").upper() in ("POST", "PUT", "PATCH", "DELETE")
+                ]
+                last_mutation = mutations[-1] if mutations else None
+                mutation_confirmed = (
+                    case_has_2xx_mut
+                    and last_mutation is not None
+                    and _is_crud_mutation_call(last_mutation)
+                )
+                confirmed = last_assertion_ok or mutation_confirmed
                 if verdict == "PASS" and not confirmed:
                     verdict = "UNVERIFIABLE"
                     reasoning = (reasoning + " (sem confirmação observada do efeito; PASS rebaixado)").strip()
@@ -959,19 +1141,14 @@ class Executor:
             new_calls = self._api_calls[api_before:]
             if new_calls:
                 api_summary = ", ".join(
-                    f"{c['method']} {c['path']} {c['status']}" for c in new_calls[-4:]
+                    f"{c['method']} {c['path']} {c['status']}"
+                    + (f" ({str(c['error'])[:110]})" if int(c.get("status") or 0) >= 400 and c.get("error") else "")
+                    for c in new_calls[-4:]
                 )
                 detail = f"{detail} [API: {api_summary}]"
                 for call in new_calls:
-                    if _is_crud_mutation_call(call):
-                        saw_2xx_mutation = True
                     if int(call.get("status") or 0) >= 400:
                         saw_error_api = True
-
-            if kind == "api_call" and ok:
-                method = str(action.get("method") or "GET").upper()
-                if method in ("POST", "PUT", "PATCH"):
-                    saw_2xx_mutation = True
 
             should_shot = (
                 kind in {"click", "press", "api_call", "assert_text", "assert_json", "goto", "fill_form"}

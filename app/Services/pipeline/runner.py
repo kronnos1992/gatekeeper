@@ -417,7 +417,8 @@ async def run_pipeline(
     status_filter: str = "",
 ) -> None:
     env = load_env()
-    llm = LLMClient(env.llm_api_key, env.llm_model, env.llm_base_url)
+    llm = LLMClient(providers=[p.model_dump() for p in env.llm_providers] or None,
+                    api_key=env.llm_api_key, model=env.llm_model, base_url=env.llm_base_url)
     import uuid
 
     run_tag = str(int(uuid.uuid4().hex[:6], 16) % 9000 + 1000)

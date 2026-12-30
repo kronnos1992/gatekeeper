@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
 import socket
 import sys
@@ -46,6 +47,12 @@ class SystemConfig(BaseModel):
     extra_checks: list[ExtraCheck] = Field(default_factory=list)
 
 
+class LLMProviderConfig(BaseModel):
+    api_key: str = ""
+    model: str = ""
+    base_url: str = ""
+
+
 class AppEnv(BaseModel):
     config_path: str
     web_dist: str
@@ -58,6 +65,7 @@ class AppEnv(BaseModel):
     llm_api_key: str = ""
     llm_model: str = "gpt-4o-mini"
     llm_base_url: str = "https://api.openai.com/v1"
+    llm_providers: list[LLMProviderConfig] = Field(default_factory=list)
 
 
 def project_root() -> Path:
@@ -241,6 +249,85 @@ def load_env(config_path: str | Path | None = None) -> AppEnv:
         if "generativelanguage.googleapis.com" in base_url
         else "gpt-4o-mini"
     )
+    def _infer_provider_defaults(key: str, model: str, base_url: str) -> tuple[str, str]:
+        """Infere base_url/model quando ausentes, com base no formato da chave."""
+        m = (model or "").strip()
+        b = (base_url or "").strip()
+        k = (key or "").strip()
+        if not b:
+            if k.startswith("AIza") or k.startswith("AQ."):
+                b = "https://generativelanguage.googleapis.com/v1beta/openai"
+            elif k.startswith("oc_"):
+                b = "https://opencode.ai/zen/v1"
+        if not m and b:
+            if "generativelanguage.googleapis.com" in b:
+                m = "gemini-3.5-flash-lite"
+            elif "opencode.ai" in b:
+                m = "big-pickle"
+        return m, b
+
+    providers: list[LLMProviderConfig] = []
+    def _add_provider(p_api_key: str, p_model: str, p_base_url: str) -> None:
+        key = (p_api_key or "").strip()
+        if not key:
+            return
+        model, base_url = _infer_provider_defaults(key, p_model, p_base_url)
+        providers.append(
+            LLMProviderConfig(
+                api_key=key,
+                model=model,
+                base_url=base_url,
+            )
+        )
+
+    # Suporta vários provedores: GATEKEEPER_LLM_PROVIDERS='[{"api_key":"...","model":"...","base_url":"..."}]'
+    raw_providers = os.environ.get("GATEKEEPER_LLM_PROVIDERS", "").strip()
+    if raw_providers:
+        try:
+            data = json.loads(raw_providers)
+            if isinstance(data, list):
+                for item in data:
+                    if isinstance(item, dict):
+                        _add_provider(
+                            str(item.get("api_key") or ""),
+                            str(item.get("model") or ""),
+                            str(item.get("base_url") or ""),
+                        )
+        except Exception:
+            pass
+
+    # Formato simples: GATEKEEPER_LLM_API_KEYS=key1,key2  (+ opcionais ..._MODELS / ..._BASE_URLS)
+    multi_keys = [k.strip() for k in os.environ.get("GATEKEEPER_LLM_API_KEYS", "").split(",") if k.strip()]
+    if multi_keys:
+        multi_models = [m.strip() for m in os.environ.get("GATEKEEPER_LLM_MODELS", "").split(",")]
+        multi_bases = [b.strip() for b in os.environ.get("GATEKEEPER_LLM_BASE_URLS", "").split(",")]
+        for idx, key in enumerate(multi_keys):
+            model = multi_models[idx] if idx < len(multi_models) and multi_models[idx] else ""
+            base = multi_bases[idx] if idx < len(multi_bases) and multi_bases[idx] else ""
+            _add_provider(key, model, base)
+
+    primary_model = os.environ.get("GATEKEEPER_LLM_MODEL", default_model)
+    _add_provider(api_key, primary_model, base_url)
+
+    # Fallback útil: se Gemini for o primário e existir OPENAI_API_KEY distinta, adiciona OpenAI como backup.
+    if gemini_key and openai_key and gemini_key != openai_key:
+        _add_provider(
+            openai_key,
+            os.environ.get("GATEKEEPER_LLM_FALLBACK_MODEL", "gpt-4o-mini"),
+            os.environ.get("GATEKEEPER_LLM_FALLBACK_BASE_URL", "https://api.openai.com/v1"),
+        )
+
+    # Dedup preservando ordem
+    deduped: list[LLMProviderConfig] = []
+    seen: set[tuple[str, str, str]] = set()
+    for p in providers:
+        ident = (p.api_key, p.model, p.base_url)
+        if ident in seen:
+            continue
+        seen.add(ident)
+        deduped.append(p)
+    providers = deduped
+
     return AppEnv(
         config_path=str(config_path or default_config_path()),
         web_dist=web_dist,
@@ -252,6 +339,7 @@ def load_env(config_path: str | Path | None = None) -> AppEnv:
         allow_private_targets=os.environ.get("GATEKEEPER_ALLOW_PRIVATE_TARGETS", "").lower()
         in ("1", "true", "yes"),
         llm_api_key=api_key,
-        llm_model=os.environ.get("GATEKEEPER_LLM_MODEL", default_model),
+        llm_model=primary_model,
         llm_base_url=base_url,
+        llm_providers=providers,
     )

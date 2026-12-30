@@ -693,3 +693,209 @@ def test_tel_input_sanitizes_letters_to_valid_digits(tmp_path):
 
 
 
+
+
+def test_agent_handles_time_picker_and_spa_edit_navigation(tmp_path):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    html = """<!doctype html>
+<html><head><meta charset="utf-8"><title>Formulário</title></head>
+<body><main>
+  <button id="edit-guardian" title="Editar encarregado" onclick="setTimeout(() => location.href = '/responsaveis/editar/3', 250)">Editar encarregado</button>
+  <cgm-time-picker class="cgm-time-picker">
+    <label>Hora de recolha <input type="text" placeholder="HH:mm" id="pickup" /></label>
+    <button type="button" class="time-icon-button" title="Seleccionar horário" aria-label="Seleccionar horário" aria-expanded="false">🕑</button>
+  </cgm-time-picker>
+  <cgm-time-picker class="cgm-time-picker">
+    <label>Hora de entrega <input type="text" placeholder="HH:mm" id="dropoff" /></label>
+    <button type="button" class="time-icon-button" title="Seleccionar horário" aria-label="Seleccionar horário" aria-expanded="false">🕑</button>
+  </cgm-time-picker>
+</main></body></html>"""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path.startswith("/responsaveis/editar/"):
+                body = "<html><body><main><h1>Editar encarregado</h1></main></body></html>".encode()
+            else:
+                body = html.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        async def flow():
+            cfg = SystemConfig(base_url=f"http://127.0.0.1:{port}")
+            async with Executor(cfg, tmp_path, "", "", allow_private=True) as ex:
+                await ex.page.goto(cfg.base_url, wait_until="domcontentloaded")
+                snap = await ex.snapshot()
+                refs = {e["label"]: e["ref"] for e in snap["elements"]}
+                inputs = [e["ref"] for e in snap["elements"] if e.get("placeholder") == "HH:mm"]
+                buttons = [
+                    e["ref"]
+                    for e in snap["elements"]
+                    if "botão do seletor de horário" in (e.get("hint") or "")
+                ]
+                assert len(inputs) == 2 and len(buttons) == 2
+
+                # fill_form targeting time-icon-button refs fills both HH:mm inputs in order
+                ok, detail = await ex._perform_agent_action(
+                    {
+                        "type": "fill_form",
+                        "fields": [
+                            {"ref": buttons[0], "value": "07:30"},
+                            {"ref": buttons[1], "value": "14:30"},
+                        ],
+                    }
+                )
+                assert ok
+                assert "07:30" in detail and "14:30" in detail
+                assert await ex.page.locator("#pickup").input_value() == "07:30"
+                assert await ex.page.locator("#dropoff").input_value() == "14:30"
+
+                # click on the time field itself is blocked (must use fill)
+                ok_click, detail_click = await ex._perform_agent_action(
+                    {"type": "click", "ref": inputs[0]}
+                )
+                assert not ok_click and "usa fill" in detail_click
+
+                # click on time-icon-button with empty input fills a default HH:mm
+                await ex.page.locator("#pickup").fill("")
+                ok_btn, detail_btn = await ex._perform_agent_action(
+                    {"type": "click", "ref": buttons[0]}
+                )
+                assert ok_btn and "campo HH:mm" in detail_btn
+                assert await ex.page.locator("#pickup").input_value() == "08:00"
+
+                # edit button waits for SPA navigation and reports the new URL
+                ok_edit, detail_edit = await ex._perform_agent_action(
+                    {"type": "click", "ref": refs["Editar encarregado"]}
+                )
+                assert ok_edit and "/responsaveis/editar/3" in detail_edit
+                assert ex.page.url.endswith("/responsaveis/editar/3")
+
+        asyncio.run(flow())
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_snapshot_clears_stale_data_gk_refs():
+    assert "removeAttribute('data-gk')" in Executor._SNAPSHOT_SCRIPT
+
+
+def test_select_option_falls_back_to_partial_match(tmp_path):
+    cfg = SystemConfig(base_url="https://alvo.exemplo.com")
+    ex = Executor(cfg, tmp_path, "", "")
+
+    class FakeLocator:
+        def __init__(self):
+            self.chosen = None
+
+        async def select_option(self, label=None, value=None, timeout=8000):
+            wanted = str(label or value)
+            if wanted not in ("PAI", "FATHER"):
+                raise ValueError("option not found")
+            self.chosen = wanted
+
+        async def evaluate(self, script):
+            return [
+                {"value": "", "label": "Seleccionar"},
+                {"value": "FATHER", "label": "Pai"},
+                {"value": "MOTHER", "label": "Mãe"},
+            ]
+
+    loc = FakeLocator()
+    chosen = asyncio.run(ex._select_option(loc, "Pai"))
+    assert chosen == "Pai" or chosen == "FATHER"
+    assert loc.chosen == "FATHER"
+
+def test_agent_pass_after_transient_route_error_then_201(tmp_path):
+    cfg = SystemConfig(base_url="https://alvo.exemplo.com")
+    ex = Executor(cfg, tmp_path, "", "")
+
+    class FakePage:
+        url = "https://alvo.exemplo.com/responsaveis/novo"
+
+        async def evaluate(self, script):
+            return {"url": self.url, "title": "Novo", "hasModal": False, "heads": [], "alerts": [], "main": "GKTEST 1234", "elements": []}
+
+        async def title(self):
+            return "Novo"
+
+        async def inner_text(self, sel):
+            return "GKTEST 1234"
+
+        async def screenshot(self, path, full_page=True):
+            from pathlib import Path
+
+            Path(path).write_bytes(b"png")
+
+    class RetryThenSuccessLLM:
+        def available(self) -> bool:
+            return True
+
+        async def plan_agent_action(self, *args, **kwargs):
+            ex._api_calls.append({
+                "method": "POST", "host": "alvo", "path": "/api/v1/family-registrations",
+                "status": 400, "error": "A rota não está disponível para novos contratos",
+            })
+            ex._api_calls.append({
+                "method": "POST", "host": "alvo", "path": "/api/v1/family-registrations",
+                "status": 201,
+            })
+            return {"type": "done", "verdict": "PASS", "reasoning": "Registo criado após trocar de rota"}
+
+    ex.page = FakePage()
+    case = TestCase(id="TC-ROTA-RETRY", title="Registar encarregado", mutates_data=True, expected="Registo criado")
+    _, _, _, final = asyncio.run(ex.run_agent_case(case, RetryThenSuccessLLM(), max_steps=3))
+    assert final is not None
+    assert final["verdict"] == "PASS"
+
+
+def test_agent_downgrades_pass_when_last_mutation_failed(tmp_path):
+    cfg = SystemConfig(base_url="https://alvo.exemplo.com")
+    ex = Executor(cfg, tmp_path, "", "")
+
+    class FakePage:
+        url = "https://alvo.exemplo.com/responsaveis/novo"
+
+        async def evaluate(self, script):
+            return {"url": self.url, "title": "Novo", "hasModal": False, "heads": [], "alerts": [], "main": "erro", "elements": []}
+
+        async def title(self):
+            return "Novo"
+
+        async def inner_text(self, sel):
+            return "erro"
+
+        async def screenshot(self, path, full_page=True):
+            from pathlib import Path
+
+            Path(path).write_bytes(b"png")
+
+    class FailedLastMutationLLM:
+        def available(self) -> bool:
+            return True
+
+        async def plan_agent_action(self, *args, **kwargs):
+            ex._api_calls.append({"method": "POST", "host": "alvo", "path": "/api/v1/family-registrations", "status": 201})
+            ex._api_calls.append({"method": "POST", "host": "alvo", "path": "/api/v1/family-registrations", "status": 400})
+            return {"type": "done", "verdict": "PASS", "reasoning": "Registo criado"}
+
+    ex.page = FakePage()
+    case = TestCase(id="TC-ROTA-FAIL", title="Registar encarregado", mutates_data=True, expected="Registo criado")
+    _, _, _, final = asyncio.run(ex.run_agent_case(case, FailedLastMutationLLM(), max_steps=3))
+    assert final is not None
+    assert final["verdict"] == "UNVERIFIABLE"
